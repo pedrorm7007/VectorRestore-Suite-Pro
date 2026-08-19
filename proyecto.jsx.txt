@@ -1,0 +1,646 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import { 
+  Upload, Image as ImageIcon, Palette, Wand2, Download, 
+  RefreshCcw, SplitSquareHorizontal, FileDown, Layers, Sparkles, Trash2, Loader2, Contrast, CircleDot, Undo2
+} from 'lucide-react';
+
+// --- CONFIGURACIÓN DE IA ---
+const apiKey = ""; // Se proporcionará por el entorno de ejecución
+
+// --- UTILIDADES DE PROCESAMIENTO DE IMÁGENES ---
+
+const applyBlur = (imageData, width, height, radius) => {
+  if (radius <= 0) return imageData;
+  const pixels = imageData.data;
+  const temp = new Uint8ClampedArray(pixels.length);
+
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      let r = 0, g = 0, b = 0;
+      let count = 0;
+      for (let cy = -radius; cy <= radius; cy++) {
+        for (let cx = -radius; cx <= radius; cx++) {
+          const ny = y + cy;
+          const nx = x + cx;
+          if (nx >= 0 && nx < width && ny >= 0 && ny < height) {
+            const i = (ny * width + nx) * 4;
+            r += pixels[i];
+            g += pixels[i + 1];
+            b += pixels[i + 2];
+            count++;
+          }
+        }
+      }
+      const i = (y * width + x) * 4;
+      temp[i] = r / count;
+      temp[i + 1] = g / count;
+      temp[i + 2] = b / count;
+      temp[i + 3] = pixels[i + 3];
+    }
+  }
+  for (let i = 0; i < pixels.length; i++) pixels[i] = temp[i];
+  return imageData;
+};
+
+const applyPosterize = (imageData, levels) => {
+  if (levels < 2) return imageData;
+  const pixels = imageData.data;
+  const step = 255 / (levels - 1);
+  for (let i = 0; i < pixels.length; i += 4) {
+    pixels[i] = Math.round(pixels[i] / step) * step;
+    pixels[i + 1] = Math.round(pixels[i + 1] / step) * step;
+    pixels[i + 2] = Math.round(pixels[i + 2] / step) * step;
+  }
+  return imageData;
+};
+
+const applyGrayscalePosterize = (imageData, levels) => {
+  if (levels < 2) levels = 2;
+  const pixels = imageData.data;
+  const step = 255 / (levels - 1);
+  for (let i = 0; i < pixels.length; i += 4) {
+    // Calcular luminancia
+    const brightness = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+    const quantized = Math.round(brightness / step) * step;
+    pixels[i] = quantized;
+    pixels[i + 1] = quantized;
+    pixels[i + 2] = quantized;
+  }
+  return imageData;
+};
+
+const applyThreshold = (imageData, threshold) => {
+  const pixels = imageData.data;
+  for (let i = 0; i < pixels.length; i += 4) {
+    const brightness = 0.299 * pixels[i] + 0.587 * pixels[i + 1] + 0.114 * pixels[i + 2];
+    const value = brightness >= threshold ? 255 : 0;
+    pixels[i] = value;
+    pixels[i + 1] = value;
+    pixels[i + 2] = value;
+    pixels[i + 3] = 255;
+  }
+  return imageData;
+};
+
+export default function App() {
+  // Estados Generales
+  const [image, setImage] = useState(null); 
+  const [processedImage, setProcessedImage] = useState(null); 
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [aiLoading, setAiLoading] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const [compareMode, setCompareMode] = useState(50); 
+  const [activeTab, setActiveTab] = useState('color'); // 'color', 'bw', 'grayscale'
+  
+  // Historial para Deshacer
+  const [history, setHistory] = useState([]);
+  
+  const canvasRef = useRef(null);
+  const originalCanvasRef = useRef(null);
+
+  // Parámetros independientes para cada modo
+  const defaultParams = {
+    color: { colorLevels: 6, simplification: 4, noiseReduction: 2 },
+    bw: { threshold: 128, thickness: 0, simplification: 2, noiseReduction: 1 },
+    grayscale: { grayLevels: 5, simplification: 3, noiseReduction: 1 }
+  };
+  
+  const [allParams, setAllParams] = useState(defaultParams);
+
+  // --- SISTEMA DE HISTORIAL (DESHACER) ---
+  const saveToHistory = useCallback(() => {
+    setHistory(prev => {
+      const newState = {
+        imageSrc: image ? image.src : null,
+        allParams: JSON.parse(JSON.stringify(allParams)),
+        activeTab: activeTab
+      };
+      const newHistory = [...prev, newState];
+      return newHistory.slice(-20); // Mantiene los últimos 20 pasos en memoria
+    });
+  }, [image, allParams, activeTab]);
+
+  const handleUndo = () => {
+    if (history.length === 0) return;
+    
+    // Extraer el último estado
+    const lastState = history[history.length - 1];
+    setHistory(prev => prev.slice(0, -1)); // Quitarlo de la pila
+
+    // Restaurar parámetros y pestaña
+    setAllParams(lastState.allParams);
+    setActiveTab(lastState.activeTab);
+
+    // Restaurar imagen
+    if (lastState.imageSrc) {
+      if (!image || image.src !== lastState.imageSrc) {
+        const img = new Image();
+        img.onload = () => setImage(img);
+        img.src = lastState.imageSrc;
+      }
+    } else {
+      setImage(null);
+    }
+  };
+
+  // Función para actualizar los parámetros de la pestaña actual
+  const updateParam = (key, value) => {
+    setAllParams(prev => ({
+      ...prev,
+      [activeTab]: { ...prev[activeTab], [key]: value }
+    }));
+  };
+
+  useEffect(() => {
+    if (!document.getElementById('imagetracer-script')) {
+      const script = document.createElement('script');
+      script.id = 'imagetracer-script';
+      script.src = 'https://unpkg.com/imagetracerjs@1.2.6/imagetracer_v1.2.6.js';
+      document.body.appendChild(script);
+    }
+  }, []);
+
+  const handleImageUpload = (e) => {
+    const file = e.target.files[0];
+    if (file) {
+      saveToHistory(); // Guardar antes de subir nueva
+      const reader = new FileReader();
+      reader.onload = (event) => {
+        const img = new Image();
+        img.onload = () => setImage(img);
+        img.src = event.target.result;
+      };
+      reader.readAsDataURL(file);
+    }
+  };
+
+  const handleReset = () => {
+    saveToHistory(); // Guardar estado por si el reset fue accidental
+    setImage(null);
+    setProcessedImage(null);
+    setAllParams(defaultParams);
+    setCompareMode(50);
+  };
+
+  const handleTabChange = (tab) => {
+    if (tab === activeTab) return;
+    saveToHistory(); // Guardar estado antes de cambiar de pestaña
+    setActiveTab(tab);
+  };
+
+  // Motor principal (adaptado por pestañas)
+  const processCanvas = useCallback(() => {
+    if (!image || !canvasRef.current || !originalCanvasRef.current) return;
+    setIsProcessing(true);
+    
+    setTimeout(() => {
+      const canvas = canvasRef.current;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const origCanvas = originalCanvasRef.current;
+      const origCtx = origCanvas.getContext('2d', { willReadFrequently: true });
+
+      const MAX_PREVIEW_SIZE = 1200;
+      let width = image.width;
+      let height = image.height;
+      if (width > MAX_PREVIEW_SIZE || height > MAX_PREVIEW_SIZE) {
+        const ratio = Math.min(MAX_PREVIEW_SIZE / width, MAX_PREVIEW_SIZE / height);
+        width = Math.floor(width * ratio);
+        height = Math.floor(height * ratio);
+      }
+
+      canvas.width = width; canvas.height = height;
+      origCanvas.width = width; origCanvas.height = height;
+
+      origCtx.fillStyle = '#FFFFFF';
+      origCtx.fillRect(0, 0, width, height);
+      origCtx.drawImage(image, 0, 0, width, height);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, width, height);
+
+      const params = allParams[activeTab];
+      const totalBlur = params.noiseReduction + params.simplification;
+      
+      if (totalBlur > 0) ctx.filter = `blur(${totalBlur}px)`;
+      ctx.drawImage(image, 0, 0, width, height);
+      ctx.filter = 'none'; 
+
+      let imageData = ctx.getImageData(0, 0, width, height);
+
+      // LÓGICA CONDICIONAL POR PESTAÑA
+      if (activeTab === 'color') {
+        imageData = applyPosterize(imageData, params.colorLevels);
+      } else if (activeTab === 'bw') {
+        const adjustedThreshold = Math.max(10, Math.min(245, params.threshold - (params.thickness * 10)));
+        imageData = applyThreshold(imageData, adjustedThreshold);
+      } else if (activeTab === 'grayscale') {
+        imageData = applyGrayscalePosterize(imageData, params.grayLevels);
+      }
+
+      ctx.putImageData(imageData, 0, 0);
+      setProcessedImage(canvas.toDataURL('image/png'));
+      setIsProcessing(false);
+    }, 10);
+  }, [image, allParams, activeTab]);
+
+  useEffect(() => {
+    processCanvas();
+  }, [processCanvas]);
+
+  const handleAIRestore = async () => {
+    if (!image) return;
+    saveToHistory(); // Guardar estado ANTES de que la IA modifique la imagen
+    setAiLoading(true);
+
+    try {
+      const MAX_API_SIZE = 1024;
+      let apiWidth = image.width;
+      let apiHeight = image.height;
+      
+      if (apiWidth > MAX_API_SIZE || apiHeight > MAX_API_SIZE) {
+        const ratio = Math.min(MAX_API_SIZE / apiWidth, MAX_API_SIZE / apiHeight);
+        apiWidth = Math.floor(apiWidth * ratio);
+        apiHeight = Math.floor(apiHeight * ratio);
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = apiWidth; canvas.height = apiHeight;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(image, 0, 0, apiWidth, apiHeight);
+      
+      const base64Image = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+
+      // PROMPT CONDICIONAL
+      let prompt = "";
+      if (activeTab === 'color') {
+        prompt = `Restaura y transforma esta imagen en una ilustración vectorial plana a color. Reglas: 1. Fondo blanco (#FFFFFF). 2. A color, máxima fidelidad original. 3. "Silueta vectorial plana" diseñada en computadora: colores sólidos limpios, cero texturas fotográficas. 4. Reconstruye inteligentemente áreas faltantes de forma coherente.`;
+      } else if (activeTab === 'bw') {
+        prompt = `Restaura esta imagen y conviértela en silueta vectorial. Reglas: 1. EXCLUSIVAMENTE blanco (#FFFFFF) y negro (#000000) puros. 2. Cero grises, degradados o ruido. 3. Reconstruye áreas faltantes. 4. Contornos definidos aptos para corte en plotter.`;
+      } else if (activeTab === 'grayscale') {
+        prompt = `Restaura y transforma esta imagen en una ilustración vectorial en escala de grises. Reglas: 1. Fondo blanco (#FFFFFF). 2. Exclusivamente tonos de gris, sin ningún otro color. 3. "Silueta vectorial plana": bloques de gris sólido, cero texturas. 4. Reconstruye áreas faltantes.`;
+      }
+
+      const payload = {
+        contents: [{ role: "user", parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64Image } }] }],
+        generationConfig: { responseModalities: ["TEXT", "IMAGE"] }
+      };
+
+      let response;
+      let retries = 5; let delay = 1000;
+      while (retries > 0) {
+        try {
+          const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image-preview:generateContent?key=${apiKey}`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+          });
+          if (!res.ok) throw new Error(await res.text());
+          response = await res.json();
+          break;
+        } catch (err) {
+          retries--;
+          if (retries === 0) throw err;
+          await new Promise(r => setTimeout(r, delay));
+          delay *= 2;
+        }
+      }
+
+      const generatedBase64 = response?.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
+      if (generatedBase64) {
+        const newImg = new Image();
+        newImg.onload = () => { setImage(newImg); setAiLoading(false); };
+        newImg.src = `data:image/jpeg;base64,${generatedBase64}`;
+      } else throw new Error('La IA no devolvió datos de imagen.');
+    } catch (error) {
+      alert(`Error IA: ${error.message}`);
+      setAiLoading(false);
+    }
+  };
+
+  const exportHighResPNG = () => {
+    if (!image) return;
+    setIsExporting(true);
+
+    setTimeout(() => {
+      try {
+        const TARGET_SIZE = 7680; 
+        const originalMaxDim = Math.max(image.width, image.height);
+        const scaleMultiplier = (originalMaxDim > 0) ? TARGET_SIZE / originalMaxDim : 1;
+
+        const exportWidth = Math.floor(image.width * scaleMultiplier);
+        const exportHeight = Math.floor(image.height * scaleMultiplier);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = exportWidth; canvas.height = exportHeight;
+        const ctx = canvas.getContext('2d');
+
+        const params = allParams[activeTab];
+        const previewScale = Math.min(1, 1200 / originalMaxDim);
+        const previewWidth = image.width * previewScale;
+        const effectScaleRatio = exportWidth / previewWidth;
+        const scaledBlur = (params.noiseReduction + params.simplification) * effectScaleRatio;
+
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, exportWidth, exportHeight);
+
+        if (scaledBlur > 0) ctx.filter = `blur(${scaledBlur}px)`;
+        ctx.drawImage(image, 0, 0, exportWidth, exportHeight);
+        ctx.filter = 'none';
+
+        let imageData = ctx.getImageData(0, 0, exportWidth, exportHeight);
+
+        // LÓGICA DE EXPORTACIÓN POR PESTAÑA
+        if (activeTab === 'color') {
+          imageData = applyPosterize(imageData, params.colorLevels);
+        } else if (activeTab === 'bw') {
+          const adjustedThreshold = Math.max(10, Math.min(245, params.threshold - (params.thickness * 10)));
+          imageData = applyThreshold(imageData, adjustedThreshold);
+        } else if (activeTab === 'grayscale') {
+          imageData = applyGrayscalePosterize(imageData, params.grayLevels);
+        }
+
+        ctx.putImageData(imageData, 0, 0);
+
+        canvas.toBlob((blob) => {
+          if (blob) {
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `vector-pro-${activeTab}-8K-${Date.now()}.png`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+          }
+          setIsExporting(false);
+        }, 'image/png');
+      } catch (error) {
+        alert("El archivo es demasiado grande para tu navegador. Intenta exportar a SVG.");
+        setIsExporting(false);
+      }
+    }, 150);
+  };
+
+  const exportSVG = () => {
+    if (!canvasRef.current || !window.ImageTracer) {
+      alert("El motor de vectorización no está listo."); return;
+    }
+    
+    // Configuración base de vectorización
+    let options = {
+      ltres: 1, qtres: 1, pathomit: 8, blurradius: 0, blurdelta: 0, strokewidth: 0
+    };
+
+    // Ajuste de colores por pestaña
+    const params = allParams[activeTab];
+    if (activeTab === 'bw') {
+      options.pal = [{r:0,g:0,b:0,a:255}, {r:255,g:255,b:255,a:255}];
+      options.colorquantcycles = 1;
+    } else if (activeTab === 'color') {
+      options.numberofcolors = params.colorLevels * 3;
+      options.colorquantcycles = 3;
+    } else if (activeTab === 'grayscale') {
+      options.numberofcolors = params.grayLevels + 1; // +1 para asegurar el blanco puro de fondo
+      options.colorquantcycles = 3;
+    }
+
+    const ctx = canvasRef.current.getContext('2d');
+    const imgData = ctx.getImageData(0, 0, canvasRef.current.width, canvasRef.current.height);
+    const svgString = window.ImageTracer.imagedataToSVG(imgData, options);
+    
+    const blob = new Blob([svgString], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `vector-pro-${activeTab}.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const getAccentColor = () => {
+    if (activeTab === 'color') return 'emerald';
+    if (activeTab === 'bw') return 'slate';
+    return 'slate';
+  };
+
+  const accentColor = getAccentColor();
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-200 font-sans flex flex-col md:flex-row overflow-hidden">
+      
+      {/* SIDEBAR */}
+      <aside className="w-full md:w-[350px] bg-slate-900 border-r border-slate-800 flex flex-col h-screen overflow-y-auto">
+        <div className="p-6 border-b border-slate-800">
+          <div className="flex items-center gap-3 mb-2">
+            <Layers className={`w-6 h-6 text-${accentColor}-500`} />
+            <h1 className="text-xl font-bold text-white tracking-wide">VectorRestore <span className={`text-${accentColor}-500`}>Suite</span></h1>
+          </div>
+          <p className="text-xs text-slate-400">Restauración y Diseño Vectorial Profesional</p>
+        </div>
+
+        <div className="p-5 flex-1 flex flex-col gap-6">
+          {!image && (
+            <div className={`border-2 border-dashed border-slate-700 rounded-xl p-8 flex flex-col items-center justify-center text-center cursor-pointer hover:border-${accentColor}-500 hover:bg-slate-800/50 transition-colors relative`}>
+              <input type="file" accept="image/*" onChange={handleImageUpload} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
+              <Upload className="w-10 h-10 text-slate-500 mb-3" />
+              <p className="text-sm font-medium text-slate-300">Sube una imagen</p>
+              <p className="text-xs text-slate-500 mt-1">JPG, PNG o WEBP</p>
+            </div>
+          )}
+
+          {image && (
+            <>
+              {/* SELECTOR DE PESTAÑAS */}
+              <div className="flex p-1 bg-slate-950 rounded-lg">
+                <button 
+                  onClick={() => handleTabChange('color')}
+                  className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${activeTab === 'color' ? 'bg-slate-800 text-emerald-400 shadow-sm' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  <Palette className="w-3.5 h-3.5" /> Color
+                </button>
+                <button 
+                  onClick={() => handleTabChange('grayscale')}
+                  className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${activeTab === 'grayscale' ? 'bg-slate-800 text-slate-300 shadow-sm' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  <CircleDot className="w-3.5 h-3.5" /> Grises
+                </button>
+                <button 
+                  onClick={() => handleTabChange('bw')}
+                  className={`flex-1 flex items-center justify-center gap-1.5 py-2 text-xs font-semibold rounded-md transition-all ${activeTab === 'bw' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-500 hover:text-slate-300'}`}
+                >
+                  <Contrast className="w-3.5 h-3.5" /> B/N
+                </button>
+              </div>
+
+              {/* BOTONES DESHACER / ELIMINAR */}
+              <div className="flex gap-2">
+                <button 
+                  onClick={handleUndo} 
+                  disabled={history.length === 0}
+                  className="flex-1 bg-slate-800/50 hover:bg-slate-800 border border-slate-700 hover:border-blue-500/50 text-slate-400 hover:text-blue-400 text-xs font-medium py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-colors disabled:opacity-40 disabled:hover:border-slate-700 disabled:hover:text-slate-400"
+                  title="Deshacer último cambio"
+                >
+                  <Undo2 className="w-3.5 h-3.5" /> Deshacer {history.length > 0 && `(${history.length})`}
+                </button>
+                <button 
+                  onClick={handleReset} 
+                  className="flex-1 bg-slate-800/50 hover:bg-slate-800 border border-slate-700 hover:border-red-500/50 text-slate-400 hover:text-red-400 text-xs font-medium py-2 px-3 rounded-lg flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Eliminar
+                </button>
+              </div>
+
+              {/* CONTROLES DINÁMICOS */}
+              <div className="space-y-5">
+                
+                {/* Sliders para Modo COLOR */}
+                {activeTab === 'color' && (
+                  <>
+                    <ControlSlider onPointerDown={saveToHistory} color="emerald" label="Detalle de Colores (Niveles)" value={allParams.color.colorLevels} min={2} max={16} onChange={(v) => updateParam('colorLevels', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="emerald" label="Suavizado de Formas" value={allParams.color.simplification} min={0} max={15} onChange={(v) => updateParam('simplification', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="emerald" label="Eliminación de Ruido" value={allParams.color.noiseReduction} min={0} max={8} onChange={(v) => updateParam('noiseReduction', v)} />
+                  </>
+                )}
+
+                {/* Sliders para Modo ESCALA DE GRISES */}
+                {activeTab === 'grayscale' && (
+                  <>
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Detalle de Grises (Niveles)" value={allParams.grayscale.grayLevels} min={2} max={12} onChange={(v) => updateParam('grayLevels', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Suavizado de Formas" value={allParams.grayscale.simplification} min={0} max={15} onChange={(v) => updateParam('simplification', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Eliminación de Ruido" value={allParams.grayscale.noiseReduction} min={0} max={8} onChange={(v) => updateParam('noiseReduction', v)} />
+                  </>
+                )}
+
+                {/* Sliders para Modo BLANCO Y NEGRO */}
+                {activeTab === 'bw' && (
+                  <>
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Umbral B/N" value={allParams.bw.threshold} min={10} max={245} onChange={(v) => updateParam('threshold', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Grosor de Elementos" value={allParams.bw.thickness} min={-10} max={10} onChange={(v) => updateParam('thickness', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Suavizado y Simplificación" value={allParams.bw.simplification} min={0} max={10} onChange={(v) => updateParam('simplification', v)} />
+                    <ControlSlider onPointerDown={saveToHistory} color="slate" label="Eliminación de Ruido" value={allParams.bw.noiseReduction} min={0} max={5} onChange={(v) => updateParam('noiseReduction', v)} />
+                  </>
+                )}
+              </div>
+
+              {/* Botón IA adaptado al modo */}
+              <div className="mt-2 pt-4 border-t border-slate-800">
+                <button 
+                  onClick={handleAIRestore}
+                  disabled={aiLoading}
+                  className={`w-full relative overflow-hidden text-white text-sm font-medium py-3 px-4 rounded-lg flex items-center justify-center gap-2 transition-all disabled:opacity-70 ${
+                    activeTab === 'color' ? 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500' :
+                    activeTab === 'bw' ? 'bg-gradient-to-r from-slate-700 to-slate-900 hover:from-slate-600 hover:to-slate-800 border border-slate-600' :
+                    'bg-gradient-to-r from-slate-600 to-slate-700 hover:from-slate-500 hover:to-slate-600'
+                  }`}
+                >
+                  {aiLoading ? <RefreshCcw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                  {aiLoading ? `Restaurando en ${activeTab === 'color' ? 'Color' : activeTab === 'bw' ? 'B/N' : 'Grises'}...` : `Reconstrucción IA (${activeTab === 'color' ? 'Color' : activeTab === 'bw' ? 'B/N' : 'Grises'})`}
+                </button>
+              </div>
+
+            </>
+          )}
+        </div>
+
+        {/* Exportación */}
+        {image && (
+          <div className="p-5 bg-slate-950/80 border-t border-slate-800 flex flex-col gap-2.5">
+            <button onClick={exportSVG} className={`w-full text-white text-sm font-medium py-2.5 px-4 rounded-lg flex items-center justify-center gap-2 transition-colors ${activeTab === 'color' ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-slate-700 hover:bg-slate-600'}`}>
+              <FileDown className="w-4 h-4" /> SVG Vector ({activeTab === 'color' ? 'Color' : activeTab === 'bw' ? 'B/N' : 'Grises'})
+            </button>
+            <button onClick={exportHighResPNG} disabled={isExporting} className="w-full bg-slate-800 hover:bg-slate-700 text-slate-300 text-sm font-medium py-2.5 px-4 rounded-lg flex items-center justify-center gap-2 transition-colors disabled:opacity-70 border border-slate-700">
+              {isExporting ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />} 
+              {isExporting ? 'Renderizando 8K...' : 'PNG 8K Ultra HD'}
+            </button>
+          </div>
+        )}
+      </aside>
+
+      {/* ÁREA PRINCIPAL */}
+      <main className="flex-1 bg-[#16181d] relative flex flex-col items-center justify-center overflow-hidden p-6">
+        <canvas ref={canvasRef} className="hidden" />
+        <canvas ref={originalCanvasRef} className="hidden" />
+
+        {!image ? (
+          <div className="text-center max-w-md opacity-40 select-none">
+            <Layers className="w-24 h-24 mx-auto mb-6 text-slate-600" />
+            <h2 className="text-2xl font-bold text-slate-400 mb-2">Área de Trabajo</h2>
+            <p className="text-slate-500">Suite Profesional: Color, Escala de Grises y Blanco y Negro.</p>
+          </div>
+        ) : (
+          <div className="w-full max-w-5xl h-full flex flex-col items-center justify-center relative">
+            <div className="absolute top-0 left-0 right-0 flex justify-between items-center z-10 bg-slate-900/80 backdrop-blur-md px-4 py-3 rounded-xl border border-slate-800 shadow-2xl">
+              <div className="flex items-center gap-3">
+                <SplitSquareHorizontal className="w-5 h-5 text-slate-400" />
+                <span className="text-sm font-medium text-slate-300">Vista Comparativa</span>
+              </div>
+              <div className="flex items-center gap-3 text-xs font-mono text-slate-400">
+                <span>{activeTab === 'color' ? 'Vector Plano' : activeTab === 'bw' ? 'Puro B/N' : 'Vector Grises'}</span>
+                <span className={`w-2 h-2 rounded-full ${isProcessing || aiLoading || isExporting ? 'bg-amber-500 animate-pulse' : activeTab === 'color' ? 'bg-emerald-500' : 'bg-slate-300'}`}></span>
+              </div>
+            </div>
+
+            <div className="relative w-full flex-1 max-h-[80vh] mt-16 rounded-xl overflow-hidden shadow-2xl bg-[#FFFFFF]" 
+                 style={{ backgroundImage: 'url("data:image/svg+xml,%3Csvg width=\'20\' height=\'20\' xmlns=\'http://www.w3.org/2000/svg\'%3E%3Cpath d=\'M0 0h10v10H0zm10 10h10v10H10z\' fill=\'%23f1f5f9\' fill-opacity=\'1\' fill-rule=\'evenodd\'/%3E%3C/svg%3E")' }}>
+              
+              {processedImage && (
+                <img src={processedImage} alt="Resultado" className="absolute inset-0 w-full h-full object-contain pointer-events-none" />
+              )}
+
+              <div className={`absolute inset-y-0 left-0 overflow-hidden border-r-2 bg-[#FFFFFF] ${activeTab === 'color' ? 'border-emerald-500' : 'border-slate-400'}`} style={{ width: `${compareMode}%` }}>
+                {image && (
+                  <img src={originalCanvasRef.current?.toDataURL()} alt="Original" className="absolute inset-0 w-screen max-w-none h-full object-contain object-left pointer-events-none opacity-90" style={{ width: canvasRef.current?.offsetWidth || '100vw' }} />
+                )}
+                <div className="absolute top-4 left-4 bg-black/60 text-white text-xs px-2 py-1 rounded shadow backdrop-blur-sm">Original</div>
+              </div>
+
+              <div className="absolute top-4 right-4 bg-black/60 text-white text-xs px-2 py-1 rounded shadow backdrop-blur-sm">
+                {activeTab === 'color' ? 'Vector Color' : activeTab === 'bw' ? 'Vector B/N' : 'Vector Grises'}
+              </div>
+
+              <input type="range" min="0" max="100" value={compareMode} onChange={(e) => setCompareMode(e.target.value)} className="absolute inset-0 w-full h-full opacity-0 cursor-ew-resize z-20" />
+              
+              <div className={`absolute inset-y-0 w-0.5 pointer-events-none z-10 ${activeTab === 'color' ? 'bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.8)]' : 'bg-slate-400 shadow-[0_0_10px_rgba(148,163,184,0.8)]'}`} style={{ left: `${compareMode}%` }}>
+                <div className={`absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-8 h-8 rounded-full flex items-center justify-center shadow-lg ${activeTab === 'color' ? 'bg-emerald-500' : 'bg-slate-500'}`}>
+                  <div className="w-1 h-4 bg-white rounded-full mx-0.5"></div><div className="w-1 h-4 bg-white rounded-full mx-0.5"></div>
+                </div>
+              </div>
+
+              {aiLoading && (
+                <div className="absolute inset-0 bg-slate-900/80 backdrop-blur-sm flex flex-col items-center justify-center z-30">
+                  <RefreshCcw className={`w-10 h-10 animate-spin mb-4 ${activeTab === 'color' ? 'text-emerald-500' : 'text-slate-400'}`} />
+                  <p className="text-white font-medium">Reconstruyendo diseño con IA...</p>
+                </div>
+              )}
+              {isExporting && (
+                <div className="absolute inset-0 bg-slate-900/90 backdrop-blur-md flex flex-col items-center justify-center z-30">
+                  <Loader2 className="w-16 h-16 text-amber-500 animate-spin mb-4" />
+                  <p className="text-white font-bold text-lg">Renderizando 8K...</p>
+                  <p className="text-slate-400 text-sm mt-2">Aplicando filtros seleccionados.</p>
+                </div>
+              )}
+            </div>
+
+            <div className="w-full mt-6 px-4 md:hidden">
+              <input type="range" min="0" max="100" value={compareMode} onChange={(e) => setCompareMode(e.target.value)} className={`w-full ${activeTab === 'color' ? 'accent-emerald-500' : 'accent-slate-500'}`} />
+            </div>
+          </div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+const ControlSlider = ({ label, value, min, max, onChange, onPointerDown, color }) => (
+  <div className="flex flex-col gap-1.5">
+    <div className="flex justify-between items-center">
+      <label className="text-xs text-slate-300 font-medium">{label}</label>
+      <span className={`text-xs bg-${color}-400/10 px-1.5 py-0.5 rounded font-mono text-${color}-400`}>{value}</span>
+    </div>
+    <input 
+      type="range" min={min} max={max} value={value} 
+      onPointerDown={onPointerDown}
+      onTouchStart={onPointerDown}
+      onChange={(e) => onChange(Number(e.target.value))}
+      className={`w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-${color}-500 hover:accent-${color}-400 transition-all`}
+    />
+  </div>
+);
